@@ -67,7 +67,7 @@ Some shapes that fit the grain especially well:
 | [`vault-evaluator`](vault-evaluator/) | Benchmarks how much a vault actually helps: runs question sets across three conditions (no context / raw source / vault) and multiple model classes, then reports comparative performance. |
 | [`article-ingestion`](article-ingestion/) | Owns the article path: **fetches** a URL into a provenance-stamped Markdown note, and **ingests** a pending article into the wiki (topic/entity synthesis, vocabulary resolution, index/log, lint trigger). Interactive or headless. |
 | [`vault-lint`](vault-lint/) | Health-check sweep — citation-resolution failures, orphan pages, missing cross-references, duplicate concepts, stale claims (including stale visual summaries), role-count drift, plus per-vault extension checks. |
-| [`visual-summary`](visual-summary/) | *(Draft.)* Draws a one-glance Excalidraw summary of a topic page. The agent picks a layout template (pipeline, hub, contrast) and writes a short label spec; the co-located script does the layout, enforces a ~40-word budget, checks overlaps, and renders a PNG for review. |
+| [`visual-summary`](visual-summary/) | *(Draft.)* Draws a one-glance Excalidraw summary of a topic page. The agent picks a layout template (pipeline, hub, contrast, flowchart, mindmap, sequence, wireframe and more) and writes a short label spec; the co-located script does the layout, enforces a ~40-word budget, checks overlaps, and renders a PNG for review. |
 
 ### Tools
 

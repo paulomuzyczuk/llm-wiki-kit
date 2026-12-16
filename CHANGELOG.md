@@ -9,6 +9,21 @@ and this project aims to adhere to [Semantic Versioning](https://semver.org/spec
 
 ### Added
 
+- **visual-summary: flowchart, mindmap, sequence and wireframe templates (MZY-409).**
+  `flowchart` (start/end, step and diamond decision nodes with labelled branches that
+  rejoin or end, laid out top to bottom, ≤ 1,000px), `mindmap` (a centre with 3–6
+  branches fanned to both sides, ≤ 2 leaves each), `sequence` (2–5 actors as grouped
+  header + lifeline, ≤ 10 ordered messages bound to the lifelines, replies dashed) and
+  `wireframe` (a grey rows × columns grid of labelled regions with placeholder hints and
+  numbered notes). Each is checked on two pages of the example vault.
+- **visual-summary: word-budget exception mechanism (MZY-410).** The default budget is
+  now 40 words; a template can carry a `max_words` override of at most 60, which needs a
+  one-line `max_words_why`, is flagged in `schema <template>` (`limits.word_budget`), and
+  is enforced by the build. None uses it yet; `map` keeps its own 200.
+- **visual-summary: schema examples are placeholders (MZY-366).** Every template's example
+  is generic text, and a spec that repeats an example phrase of more than 3 words draws
+  `warning: example text copied`.
+
 - **`install-obsidian-plugins.py`** — installs the default Obsidian plugin set into a
   vault (or `--all` under the vaults directory): Hover Editor, Strange New Worlds,
   Omnisearch + Text Extractor, PDF++, Excalidraw, Supercharged Links and Quiet Outline,

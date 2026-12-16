@@ -49,8 +49,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 # ---- budgets (the definition of a *visual* summary) -----------------------
-MAX_WORDS = 100  # words in a single-idea drawing, excluding title and subtitle; build fails above
-MAP_MAX_WORDS = 200  # the same for a page-overview map
+MAX_WORDS = 40  # words in a drawing, excluding title and subtitle; build fails above
+OVERRIDE_MAX_WORDS = 60  # ceiling for a template's `max_words` exception (needs a justification)
+MAP_MAX_WORDS = 200  # the page-overview map's own budget (MZY-348), outside the exception rule
 MAX_LABEL_WORDS = 4
 MAX_EDGE_WORDS = 3  # tree edge labels sit on an arrow
 MAX_DETAIL_WORDS = 8
@@ -219,6 +220,30 @@ class Scene:
             if b['type'] == 'text':
                 self.byid[b['id']]['y'] += grow / 2
 
+    def move(self, box: dict, dx: float = 0, dy: float = 0) -> None:
+        """Shift a shape and its bound label."""
+        for el in (box, *(self.byid[b['id']] for b in box['boundElements'] if b['type'] == 'text')):
+            el['x'] = round(el['x'] + dx, 1)
+            el['y'] = round(el['y'] + dy, 1)
+
+    def line(self, x1: float, y1: float, x2: float, y2: float, color=INK, width=2) -> dict:
+        """A free-standing straight line."""
+        return self._add(
+            'line',
+            x1,
+            y1,
+            abs(x2 - x1),
+            abs(y2 - y1),
+            strokeColor=color,
+            strokeWidth=width,
+            points=[[0, 0], [round(x2 - x1, 1), round(y2 - y1, 1)]],
+            lastCommittedPoint=None,
+            startBinding=None,
+            endBinding=None,
+            startArrowhead=None,
+            endArrowhead=None,
+        )
+
     def connect(
         self,
         a: dict,
@@ -339,6 +364,9 @@ def edge_point(el: dict, towards: tuple[float, float]) -> tuple[float, float]:
     if el['type'] == 'ellipse':
         a, b = el['width'] / 2, el['height'] / 2
         s = 1 / ((dx / a) ** 2 + (dy / b) ** 2) ** 0.5
+        return cx + dx * s, cy + dy * s
+    if el['type'] == 'diamond':
+        s = 1 / (abs(dx) / (el['width'] / 2) + abs(dy) / (el['height'] / 2))
         return cx + dx * s, cy + dy * s
     sx = (el['width'] / 2) / abs(dx) if dx else float('inf')
     sy = (el['height'] / 2) / abs(dy) if dy else float('inf')
@@ -1062,7 +1090,7 @@ CAUSAL_ROLES = {  # role: (fill, stroke)
 }
 
 
-def causal_layers(nodes: list[dict], edges: list[dict]) -> dict[str, int]:
+def causal_layers(nodes: list[dict], edges: list[dict], what: str = 'causal-map') -> dict[str, int]:
     """Column of each node: the length of the longest path that reaches it."""
     layer = {n['id']: 0 for n in nodes}
     for _ in nodes:  # a DAG settles within len(nodes) passes; a loop never does
@@ -1073,7 +1101,7 @@ def causal_layers(nodes: list[dict], edges: list[dict]) -> dict[str, int]:
                 changed = True
         if not changed:
             return layer
-    raise SpecError('causal-map edges form a loop; draw feedback with `cycle`')
+    raise SpecError(f'{what} edges form a loop; draw feedback with `cycle`')
 
 
 def tpl_causal(sc: Scene, spec: dict) -> None:
@@ -1426,6 +1454,417 @@ def tpl_map(sc: Scene, spec: dict) -> None:
             lx += 130
 
 
+# ---- flowchart ------------------------------------------------------------
+FLOW_STYLE = {  # kind: (shape, fill, stroke, width, min height)
+    'start': ('ellipse', '#f1f3f5', INK, 230, 70),
+    'end': ('ellipse', '#f1f3f5', INK, 230, 70),
+    'step': ('rectangle', *PALETTE[0], 210, 70),
+    'decision': ('diamond', *PALETTE[2], 250, 120),
+}
+FLOW_MAX_WIDTH = 1000  # px: reads at page-column width
+FLOW_GAP_X, FLOW_GAP_Y = 70, 100
+
+
+def tpl_flowchart(sc: Scene, spec: dict) -> None:
+    """Top-to-bottom flow: steps, diamond decisions with labelled branches that rejoin or end.
+
+    A node's row is the longest path reaching it; within a row nodes sit under the mean of
+    their parents, pushed apart where they collide. An arrow that would run through a node
+    on a skipped row detours round the side instead.
+    """
+    nodes, edges = spec['nodes'], spec['edges']
+    if not 3 <= len(nodes) <= 8:
+        raise SpecError('flowchart needs 3–8 nodes')
+    byid = {n['id']: n for n in nodes}
+    if len(byid) != len(nodes):
+        raise SpecError('flowchart node ids must be unique')
+    for n in nodes:
+        if n.get('kind', 'step') not in FLOW_STYLE:
+            raise SpecError(f'node kind must be one of {tuple(FLOW_STYLE)}, not {n["kind"]!r}')
+    for e in edges:
+        for k in ('from', 'to'):
+            if e[k] not in byid:
+                raise SpecError(f'edge {k} {e[k]!r} is not a node id')
+    for n in nodes:
+        kind, out = n.get('kind', 'step'), [e for e in edges if e['from'] == n['id']]
+        if kind == 'decision' and (len(out) < 2 or not all(e.get('label') for e in out)):
+            raise SpecError(f'decision {n["label"]!r} needs 2+ outgoing edges, each labelled')
+        if kind == 'end' and out:
+            raise SpecError(f'end node {n["label"]!r} has an outgoing edge')
+    layer = causal_layers(nodes, edges, 'flowchart')
+    rows: dict[int, list[dict]] = {}
+    for n in nodes:
+        rows.setdefault(layer[n['id']], []).append(n)
+
+    def kind_of(n: dict) -> str:
+        return n.get('kind', 'step')
+
+    cx: dict[str, float] = {}
+    for li in sorted(rows):
+        row = rows[li]
+        parents = {n['id']: [cx[e['from']] for e in edges if e['to'] == n['id']] for n in row}
+        wanted = [sum(p) / len(p) if p else None for p in (parents[n['id']] for n in row)]
+        known = [w for w in wanted if w is not None]
+        base = sum(known) / len(known) if known else 0
+        wanted = [base if w is None else w for w in wanted]
+        order = sorted(range(len(row)), key=lambda i: wanted[i])  # stable: ties keep spec order
+        row[:] = [row[i] for i in order]
+        wanted = [wanted[i] for i in order]
+        widths = [FLOW_STYLE[kind_of(n)][3] for n in row]
+        placed: list[float] = []
+        for i, x in enumerate(wanted):
+            min_x = placed[-1] + widths[i - 1] / 2 + FLOW_GAP_X + widths[i] / 2 if i else x
+            placed.append(max(x, min_x))
+        drift = sum(w - p for w, p in zip(wanted, placed, strict=True)) / len(row)
+        for n, p in zip(row, placed, strict=True):
+            cx[n['id']] = p + drift
+    left = min(cx[n['id']] - FLOW_STYLE[kind_of(n)][3] / 2 for n in nodes)
+    right = max(cx[n['id']] + FLOW_STYLE[kind_of(n)][3] / 2 for n in nodes)
+    if right - left > FLOW_MAX_WIDTH:
+        raise SpecError(
+            f'flowchart is {round(right - left)}px wide (max {FLOW_MAX_WIDTH}): '
+            'put fewer nodes side by side'
+        )
+    y = sc.header(spec)
+    boxes: dict[str, dict] = {}
+    for li in sorted(rows):
+        made = []
+        for n in rows[li]:
+            shape, fill, stroke, w, min_h = FLOW_STYLE[kind_of(n)]
+            made.append(
+                sc.shape(
+                    shape,
+                    cx[n['id']] - left - w / 2,
+                    y,
+                    w,
+                    n['label'],
+                    size=18 if shape == 'diamond' else 20,
+                    fill=fill,
+                    stroke=stroke,
+                    text_color=INK,
+                    min_h=min_h,
+                )
+            )
+        row_h = max(b['height'] for b in made)
+        for n, b in zip(rows[li], made, strict=True):
+            sc.move(b, dy=(row_h - b['height']) / 2)  # centre each node on its row
+            boxes[n['id']] = b
+        y += row_h + FLOW_GAP_Y
+    obstacles = {i: box(b) for i, b in boxes.items()}
+
+    def blocked(p, q, skip) -> bool:
+        return any(
+            segment_hits_box(p, q, bx, shrink=3) for i, bx in obstacles.items() if i not in skip
+        )
+
+    for e in edges:
+        a, b = boxes[e['from']], boxes[e['to']]
+        skip = {e['from'], e['to']}
+        kw: dict = {}
+        p, q = edge_point(a, centre(b)), edge_point(b, centre(a))
+        if layer[e['to']] - layer[e['from']] > 1 and blocked(p, q, skip):
+            span = [
+                boxes[n['id']]
+                for n in nodes
+                if layer[e['from']] <= layer[n['id']] <= layer[e['to']]
+            ]
+            for sign in (1, -1):  # detour round the right, else the left
+                vx = (
+                    max(box(s)[2] for s in span) + 50
+                    if sign > 0
+                    else min(box(s)[0] for s in span) - 50
+                )
+                sx = a['x'] + a['width'] if sign > 0 else a['x']
+                ex = b['x'] + b['width'] if sign > 0 else b['x']
+                pts = [
+                    (sx, centre(a)[1]),
+                    (vx, centre(a)[1]),
+                    (vx, centre(b)[1]),
+                    (ex, centre(b)[1]),
+                ]
+                if not any(blocked(s, t, skip) for s, t in zip(pts, pts[1:], strict=False)):
+                    kw = {'ends': (pts[0], pts[-1]), 'via': pts[1:-1]}
+                    break
+        sc.connect(a, b, label=e.get('label'), **kw)
+
+
+def texts_flowchart(s):
+    nodes = s.get('nodes', [])
+    return [n['label'] for n in nodes], [], []
+
+
+def edges_flowchart(s):
+    return [e['label'] for e in s.get('edges', []) if e.get('label')]
+
+
+# ---- mindmap --------------------------------------------------------------
+MINDMAP_W = {'centre': 200, 'branch': 160, 'leaf': 150, 'gap': 44}
+
+
+def tpl_mindmap(sc: Scene, spec: dict) -> None:
+    """A centre with 3–6 branches fanned to both sides, each with up to two leaves.
+
+    Branches read clockwise from the top right; a branch and its leaves share a colour.
+    """
+    branches = spec['branches']
+    if not 3 <= len(branches) <= 6:
+        raise SpecError('mindmap needs 3–6 branches')
+    if any(len(b.get('children', [])) > 2 for b in branches):
+        raise SpecError('mindmap branches have at most 2 leaves')
+    CW, BW, LW, GAP = (MINDMAP_W[k] for k in ('centre', 'branch', 'leaf', 'gap'))
+    y0 = sc.header(spec)
+    k = (len(branches) + 1) // 2
+    sides = [(branches[:k], 1), (branches[k:][::-1], -1)]  # right top-down, left bottom-up
+    centre_x = LW + GAP + BW + GAP
+    colour = {id(b): PALETTE[i % len(PALETTE)] for i, b in enumerate(branches)}
+    placed = []  # per side: (blocks, total height); a block = (branch box, [leaf boxes], height)
+    for items, sign in sides:
+        bx = centre_x + CW + GAP if sign > 0 else centre_x - GAP - BW
+        lx = bx + BW + GAP if sign > 0 else bx - GAP - LW
+        blocks = []
+        for br in items:
+            fill, stroke = colour[id(br)]
+            bb = sc.shape('rectangle', bx, 0, BW, br['label'], size=20, fill=fill,
+                          stroke=stroke, min_h=60)  # fmt: skip
+            leaves = [
+                sc.shape(
+                    'rectangle',
+                    lx,
+                    0,
+                    LW,
+                    c['label'],
+                    size=18,
+                    fill='#ffffff',
+                    stroke=stroke,
+                    min_h=50,
+                )  # fmt: skip
+                for c in br.get('children', [])
+            ]
+            stack_h = sum(le['height'] for le in leaves) + 14 * max(len(leaves) - 1, 0)
+            blocks.append((bb, leaves, max(bb['height'], stack_h)))
+        placed.append((blocks, sum(h for *_, h in blocks) + 26 * (len(blocks) - 1)))
+    height = max(h for _, h in placed)
+    cy = y0 + height / 2
+    hub = sc.shape('ellipse', centre_x, cy - 60, CW, spec['center'], size=24, fill='#f8f9fa',
+                   stroke=INK, min_h=120)  # fmt: skip
+    for (blocks, total), (items, _) in zip(placed, sides, strict=True):
+        top = cy - total / 2
+        for (bb, leaves, h), br in zip(blocks, items, strict=True):
+            mid = top + h / 2
+            sc.move(bb, dy=mid - bb['height'] / 2 - bb['y'])
+            leaf_top = mid - (sum(le['height'] for le in leaves) + 14 * (len(leaves) - 1)) / 2
+            for le in leaves:
+                sc.move(le, dy=leaf_top - le['y'])
+                leaf_top += le['height'] + 14
+            stroke = colour[id(br)][1]
+            sc.connect(hub, bb, color=stroke, head=False)
+            for le in leaves:
+                sc.connect(bb, le, color=stroke, head=False)
+            top += h + 26
+
+
+def texts_mindmap(s):
+    branches = s.get('branches', [])
+    leaves = [c['label'] for b in branches for c in b.get('children', [])]
+    return [s.get('center', ''), *[b['label'] for b in branches], *leaves], [], []
+
+
+# ---- sequence -------------------------------------------------------------
+SEQ_MAX_WIDTH = 1100  # px: five actors with labelled messages
+SEQ_ACTOR_W, SEQ_ROW = 170, 64
+
+
+def tpl_sequence(sc: Scene, spec: dict) -> None:
+    """Actors as header boxes with lifelines; messages stack top to bottom as arrows.
+
+    Each lifeline is a thin shape grouped with its actor, and every message arrow is bound
+    to the two lifelines it joins, so moving an actor takes its lifeline along and the
+    arrows follow. A `reply` is drawn dashed.
+    """
+    actors, msgs = spec['actors'], spec['messages']
+    if not 2 <= len(actors) <= 5:
+        raise SpecError('sequence needs 2–5 actors')
+    if not 1 <= len(msgs) <= 10:
+        raise SpecError('sequence needs 1–10 messages')
+    index = {a['id']: i for i, a in enumerate(actors)}
+    if len(index) != len(actors):
+        raise SpecError('sequence actor ids must be unique')
+    for m in msgs:
+        for k in ('from', 'to'):
+            if m[k] not in index:
+                raise SpecError(f'message {k} {m[k]!r} is not an actor id')
+        if m['from'] == m['to']:
+            raise SpecError(f'message {m["label"]!r} goes from an actor to itself')
+        if m.get('kind', 'call') not in ('call', 'reply'):
+            raise SpecError(f'message kind must be "call" or "reply", not {m["kind"]!r}')
+    step = max(
+        [200]
+        + [
+            len(m['label']) * DETAIL * CHAR_W / abs(index[m['to']] - index[m['from']]) + 50
+            for m in msgs
+        ]
+    )
+    width = (len(actors) - 1) * step + SEQ_ACTOR_W
+    if width > SEQ_MAX_WIDTH:
+        raise SpecError(
+            f'sequence is {round(width)}px wide (max {SEQ_MAX_WIDTH}): shorten the message labels'
+        )
+    y0 = sc.header(spec)
+    heads = [
+        sc.shape(
+            'rectangle',
+            i * step,
+            y0,
+            SEQ_ACTOR_W,
+            a['label'],
+            size=20,
+            fill=PALETTE[i % len(PALETTE)][0],
+            stroke=PALETTE[i % len(PALETTE)][1],
+            min_h=60,
+        )  # fmt: skip
+        for i, a in enumerate(actors)
+    ]
+    head_h = max(h['height'] for h in heads)
+    for h in heads:
+        sc.set_height(h, head_h)
+    top = y0 + head_h + 6
+    lives = []
+    for i, h in enumerate(heads):
+        fill, stroke = PALETTE[i % len(PALETTE)]
+        life = backdrop(
+            sc._add(
+                'rectangle',
+                i * step + SEQ_ACTOR_W / 2 - 4,
+                top,
+                8,
+                40 + len(msgs) * SEQ_ROW,
+                backgroundColor=fill,
+                strokeColor=stroke,
+                strokeWidth=1,
+                strokeStyle='dashed',
+                roundness={'type': 3},
+            )  # fmt: skip
+        )
+        sc.group(h, life)
+        lives.append(life)
+    for k, m in enumerate(msgs):
+        a, b = index[m['from']], index[m['to']]
+        sign = 1 if b > a else -1
+        y = top + 40 + k * SEQ_ROW
+        x1 = lives[a]['x'] + 4 + sign * 4
+        x2 = lives[b]['x'] + 4 - sign * 4
+        sc.connect(
+            lives[a],
+            lives[b],
+            color=PALETTE[a % len(PALETTE)][1],
+            dashed=m.get('kind', 'call') == 'reply',
+            label=m['label'],
+            ends=((x1, y), (x2, y)),
+        )
+
+
+def texts_sequence(s):
+    return [a['label'] for a in s.get('actors', [])], [], []
+
+
+def edges_sequence(s):
+    return [m['label'] for m in s.get('messages', [])]
+
+
+# ---- wireframe ------------------------------------------------------------
+WIRE_KINDS = ('chart', 'table', 'text', 'image', 'filter', 'nav', 'blank')
+WIRE_FRAME_W, WIRE_PAD, WIRE_GAP, WIRE_CELL_H = 900, 20, 12, 130
+WIRE_FILL, WIRE_STROKE, WIRE_INK = '#f1f3f5', '#868e96', '#495057'
+
+
+def wire_placeholder(sc: Scene, kind: str, x: float, y: float, w: float, h: float) -> list[dict]:
+    """Greyed-out hint of what a region holds, in its bottom strip (below the label)."""
+    base, ink = y + h - 14, '#adb5bd'
+    out: list[dict] = []
+    if kind == 'chart':
+        for i, bar in enumerate((10, 18, 14, 24)):
+            out.append(sc._add('rectangle', x + w / 2 - 44 + i * 24, base - bar, 16, bar,
+                               backgroundColor=ink, strokeColor=ink))  # fmt: skip
+    elif kind in ('table', 'text'):
+        for i, frac in enumerate((0.6, 0.6, 0.6) if kind == 'table' else (0.7, 0.5)):
+            ly = base - 6 - i * 9 if kind == 'table' else base - 4 - i * 10
+            out.append(sc.line(x + w * (1 - frac) / 2, ly, x + w * (1 + frac) / 2, ly, ink))
+    elif kind == 'image':
+        out.append(sc._add('rectangle', x + w / 2 - 22, base - 26, 44, 26, strokeColor=ink))
+        out.append(sc.line(x + w / 2 - 22, base - 26, x + w / 2 + 22, base, ink))
+        out.append(sc.line(x + w / 2 + 22, base - 26, x + w / 2 - 22, base, ink))
+    elif kind == 'filter':
+        out.append(sc._add('rectangle', x + w / 2 - 45, base - 20, 90, 20, strokeColor=ink,
+                           roundness={'type': 3}))  # fmt: skip
+    elif kind == 'nav':
+        for i in range(3):
+            out.append(
+                sc.line(x + w / 2 - 54 + i * 40, base - 6, x + w / 2 - 22 + i * 40, base - 6, ink)
+            )
+    return [backdrop(e) for e in out]
+
+
+def tpl_wireframe(sc: Scene, spec: dict) -> None:
+    """A frame with named regions on a rows × columns grid; numbered notes sit below it.
+
+    Regions are grey and low-fidelity. Each has its label bound inside and is grouped with
+    its placeholder hint and note badge, so it moves as one piece.
+    """
+    rows, cols = spec['grid']['rows'], spec['grid']['cols']
+    regions = spec['regions']
+    if not (1 <= rows <= 5 and 1 <= cols <= 4):
+        raise SpecError('wireframe grid is 1–5 rows by 1–4 columns')
+    if not 2 <= len(regions) <= 8:
+        raise SpecError('wireframe needs 2–8 regions')
+    used: dict[tuple[int, int], str] = {}
+    for r in regions:
+        r0, c0, rs, cs = r['row'], r['col'], r.get('rows', 1), r.get('cols', 1)
+        if r.get('kind', 'blank') not in WIRE_KINDS:
+            raise SpecError(f'region kind must be one of {WIRE_KINDS}, not {r["kind"]!r}')
+        if r0 < 1 or c0 < 1 or rs < 1 or cs < 1 or r0 + rs - 1 > rows or c0 + cs - 1 > cols:
+            raise SpecError(f'region {r["label"]!r} falls outside the {rows}×{cols} grid')
+        for i in range(r0, r0 + rs):
+            for j in range(c0, c0 + cs):
+                if (i, j) in used:
+                    raise SpecError(f'regions {used[i, j]!r} and {r["label"]!r} overlap')
+                used[i, j] = r['label']
+    if sum(bool(r.get('note')) for r in regions) > 4:
+        raise SpecError('wireframe has at most 4 notes')
+    y0 = sc.header(spec)
+    cw = (WIRE_FRAME_W - 2 * WIRE_PAD - (cols - 1) * WIRE_GAP) / cols
+    fh = 2 * WIRE_PAD + rows * WIRE_CELL_H + (rows - 1) * WIRE_GAP
+    frame = sc._add('rectangle', 0, y0, WIRE_FRAME_W, fh, strokeColor='#adb5bd',
+                    backgroundColor='#ffffff', roundness={'type': 3})  # fmt: skip
+    backdrop(frame)
+    number = 0
+    for r in regions:
+        rs, cs = r.get('rows', 1), r.get('cols', 1)
+        x = WIRE_PAD + (r['col'] - 1) * (cw + WIRE_GAP)
+        y = y0 + WIRE_PAD + (r['row'] - 1) * (WIRE_CELL_H + WIRE_GAP)
+        w = cs * cw + (cs - 1) * WIRE_GAP
+        h = rs * WIRE_CELL_H + (rs - 1) * WIRE_GAP
+        reg = sc.shape('rectangle', x, y, w, r['label'], size=18, fill=WIRE_FILL,
+                       stroke=WIRE_STROKE, text_color=WIRE_INK, min_h=h)  # fmt: skip
+        parts = [reg, *wire_placeholder(sc, r.get('kind', 'blank'), x, y, w, h)]
+        if r.get('note'):
+            number += 1
+            badge = backdrop(sc._add('ellipse', x + 8, y + 8, 28, 28, backgroundColor=VERDICT[0],
+                                     strokeColor=VERDICT[1]))  # fmt: skip
+            num = sc.text(x + 8 + 8, y + 8 + 4, str(number), size=16, color=INK, align='center',
+                          width=12, container=badge['id'])  # fmt: skip
+            badge['boundElements'].append({'type': 'text', 'id': num['id']})
+            parts.append(badge)
+        sc.group(*parts)
+    ny = y0 + fh + 30
+    for i, r in enumerate(r for r in regions if r.get('note')):
+        sc.text(0, ny + i * 30, f'{i + 1}   {r["note"]}', size=18, color=INK)
+
+
+def texts_wireframe(s):
+    regions = s.get('regions', [])
+    return [r['label'] for r in regions], [r.get('note', '') for r in regions], []
+
+
 def stack(sc: Scene, points: list[str], x0: float, x1: float, cy: float, ink: str) -> list[dict]:
     """Points stacked and centred vertically on cy within [x0, x1]."""
     w = x1 - x0
@@ -1449,6 +1888,24 @@ class Template:
     fields: dict
     example: dict
     max_words: int = MAX_WORDS
+    max_words_why: str = ''  # one line: why the format needs more than MAX_WORDS
+    edge_words: int = MAX_EDGE_WORDS  # words allowed on an edge or message label
+    edge_texts: Callable[[dict], list[str]] = lambda s: []  # labels that sit on arrows
+
+    def __post_init__(self) -> None:
+        if self.max_words == MAX_WORDS or self.max_words == MAP_MAX_WORDS:
+            return
+        if self.max_words > OVERRIDE_MAX_WORDS:
+            raise ValueError(f'max_words {self.max_words} is above the {OVERRIDE_MAX_WORDS} cap')
+        if self.max_words < MAX_WORDS or not self.max_words_why:
+            raise ValueError(
+                f'max_words {self.max_words} needs a value in {MAX_WORDS}–{OVERRIDE_MAX_WORDS} '
+                'and a max_words_why justification'
+            )
+
+    @property
+    def exception(self) -> bool:
+        return self.max_words > MAX_WORDS
 
 
 def _labels_details(items, label='label', detail='detail'):
@@ -1506,6 +1963,14 @@ def texts_tree(s):
     return [n['label'] for n in nodes], [n.get('detail', '') for n in nodes], []
 
 
+def edges_tree(s):
+    return [n['edge'] for n, _ in walk(s['root']) if n.get('edge')] if 'root' in s else []
+
+
+def edges_causal(s):
+    return [e['label'] for e in s.get('edges', []) if e.get('label')]
+
+
 def texts_funnel(s):
     labels, details = _labels_details(s.get('stages', []))
     return labels, details, [s.get('note', '')]
@@ -1548,16 +2013,16 @@ TEMPLATES: dict[str, Template] = {
         },
         {
             'template': 'pipeline',
-            'page': 'release-engineering',
-            'title': 'Marketing-mix modeling',
+            'page': 'example-page',
+            'title': 'Example title',
             'steps': [
-                {'label': 'Collect', 'detail': 'sales, price, media, promo'},
+                {'label': 'Step A', 'detail': 'placeholder detail'},
                 {
-                    'label': 'Specify',
-                    'detail': 'adstock, saturation',
-                    'note': {'text': 'No carryover → inflated elasticity', 'kind': 'risk'},
+                    'label': 'Step B',
+                    'detail': 'placeholder detail',
+                    'note': {'text': 'a risk that breaks step B', 'kind': 'risk'},
                 },
-                {'label': 'Allocate', 'note': {'text': 'Optimum is a range', 'kind': 'tip'}},
+                {'label': 'Step C', 'note': {'text': 'a tip that saves step C', 'kind': 'tip'}},
             ],
         },
     ),
@@ -1573,13 +2038,13 @@ TEMPLATES: dict[str, Template] = {
         },
         {
             'template': 'hub',
-            'page': 'project-governance-elements',
-            'title': 'Brand elements',
-            'center': 'Brand element',
+            'page': 'example-page',
+            'title': 'Example title',
+            'center': 'Central concept',
             'spokes': [
-                {'label': 'Memorable', 'group': 'builds the brand'},
-                {'label': 'Meaningful', 'group': 'builds the brand'},
-                {'label': 'Protectable', 'group': 'defends the brand'},
+                {'label': 'Facet A', 'group': 'class one'},
+                {'label': 'Facet B', 'group': 'class one'},
+                {'label': 'Facet C', 'group': 'class two'},
             ],
         },
     ),
@@ -1596,11 +2061,11 @@ TEMPLATES: dict[str, Template] = {
         },
         {
             'template': 'contrast',
-            'page': 'long-run-maintenance-effects',
-            'title': 'Long-run advertising effects',
-            'left': {'label': 'Sharp', 'points': ['Grow penetration, not loyalty']},
-            'right': {'label': 'Binet & Field', 'points': ['Brand-building vs activation']},
-            'verdict': 'Brand building grows the stock; activation harvests it',
+            'page': 'example-page',
+            'title': 'Example title',
+            'left': {'label': 'Position A', 'points': ['placeholder point for A']},
+            'right': {'label': 'Position B', 'points': ['placeholder point for B']},
+            'verdict': 'placeholder verdict on A versus B',
         },
     ),
     'cycle': Template(
@@ -1612,14 +2077,14 @@ TEMPLATES: dict[str, Template] = {
         {'stages': '3–6 × {label, detail?}', 'center': 'optional label inside the loop'},
         {
             'template': 'cycle',
-            'page': 'code-review-process',
-            'title': 'Database marketing process',
-            'center': 'Learning loop',
+            'page': 'example-page',
+            'title': 'Example title',
+            'center': 'Loop name',
             'stages': [
-                {'label': 'Define problem'},
-                {'label': 'Analyse data'},
-                {'label': 'Implement campaign'},
-                {'label': 'Evaluate', 'detail': 'new data re-enters the database'},
+                {'label': 'Stage A'},
+                {'label': 'Stage B'},
+                {'label': 'Stage C'},
+                {'label': 'Stage D', 'detail': 'placeholder: feeds stage A'},
             ],
         },
     ),
@@ -1638,15 +2103,15 @@ TEMPLATES: dict[str, Template] = {
         },
         {
             'template': 'matrix',
-            'page': 'project-growth-strategies',
-            'title': 'Ansoff matrix',
-            'x_axis': {'label': 'Products', 'low': 'current', 'high': 'new'},
-            'y_axis': {'label': 'Markets', 'low': 'current', 'high': 'new'},
+            'page': 'example-page',
+            'title': 'Example title',
+            'x_axis': {'label': 'Axis X', 'low': 'low', 'high': 'high'},
+            'y_axis': {'label': 'Axis Y', 'low': 'low', 'high': 'high'},
             'quadrants': {
-                'top_left': {'label': 'Market development'},
-                'top_right': {'label': 'Diversification'},
-                'bottom_left': {'label': 'Market penetration'},
-                'bottom_right': {'label': 'Product development'},
+                'top_left': {'label': 'Case one'},
+                'top_right': {'label': 'Case two'},
+                'bottom_left': {'label': 'Case three'},
+                'bottom_right': {'label': 'Case four'},
             },
         },
     ),
@@ -1664,15 +2129,15 @@ TEMPLATES: dict[str, Template] = {
         },
         {
             'template': 'timeline',
-            'page': 'project-life-cycle',
-            'title': 'Product life cycle',
+            'page': 'example-page',
+            'title': 'Example title',
             'phases': [
-                {'label': 'Introduction'},
-                {'label': 'Growth'},
-                {'label': 'Maturity'},
-                {'label': 'Decline'},
+                {'label': 'Phase A'},
+                {'label': 'Phase B'},
+                {'label': 'Phase C'},
+                {'label': 'Phase D'},
             ],
-            'curve': {'label': 'Sales', 'values': [1, 3, 4, 2]},
+            'curve': {'label': 'Measure', 'values': [1, 3, 4, 2]},
         },
     ),
     'tree': Template(
@@ -1689,16 +2154,17 @@ TEMPLATES: dict[str, Template] = {
         },
         {
             'template': 'tree',
-            'page': 'estimation-methods-taxonomy',
-            'title': 'Forecasting methods',
+            'page': 'example-page',
+            'title': 'Example title',
             'root': {
-                'label': 'Forecast',
+                'label': 'Root',
                 'children': [
-                    {'label': 'Qualitative', 'edge': 'no data'},
-                    {'label': 'Quantitative', 'edge': 'past data'},
+                    {'label': 'Branch A', 'edge': 'edge one'},
+                    {'label': 'Branch B', 'edge': 'edge two'},
                 ],
             },
         },
+        edge_texts=edges_tree,
     ),
     'funnel': Template(
         tpl_funnel,
@@ -1713,12 +2179,12 @@ TEMPLATES: dict[str, Template] = {
         },
         {
             'template': 'funnel',
-            'page': 'contributor-acquisition-funnel',
-            'title': 'Customer acquisition funnel',
+            'page': 'example-page',
+            'title': 'Example title',
             'stages': [
-                {'label': 'Awareness'},
-                {'label': 'Appeal'},
-                {'label': 'Act'},
+                {'label': 'Stage A'},
+                {'label': 'Stage B'},
+                {'label': 'Stage C'},
             ],
         },
     ),
@@ -1736,11 +2202,11 @@ TEMPLATES: dict[str, Template] = {
         },
         {
             'template': 'venn',
-            'page': 'copyleft-vs-permissive-licenses',
-            'title': 'Customer vs brand equity',
-            'left': {'label': 'Customer equity', 'points': ['Financial value']},
-            'right': {'label': 'Brand equity', 'points': ['Strategic guidance']},
-            'both': {'points': ['Loyalty']},
+            'page': 'example-page',
+            'title': 'Example title',
+            'left': {'label': 'Lens A', 'points': ['only in A']},
+            'right': {'label': 'Lens B', 'points': ['only in B']},
+            'both': {'points': ['shared by both']},
         },
     ),
     'spectrum': Template(
@@ -1759,17 +2225,17 @@ TEMPLATES: dict[str, Template] = {
         },
         {
             'template': 'spectrum',
-            'page': 'release-engineering',
-            'section': 'Elasticity benchmarks',
-            'title': 'Elasticity benchmarks',
-            'axis': {'label': 'elasticity', 'min': 0.08, 'max': 3, 'scale': 'log'},
+            'page': 'example-page',
+            'section': 'Example heading',
+            'title': 'Example title',
+            'axis': {'label': 'measure', 'min': 0.1, 'max': 10, 'scale': 'log'},
             'bands': [
-                {'from': 0.08, 'to': 1, 'label': 'inelastic'},
-                {'from': 1, 'to': 3, 'label': 'elastic'},
+                {'from': 0.1, 'to': 1, 'label': 'low band'},
+                {'from': 1, 'to': 10, 'label': 'high band'},
             ],
             'marks': [
-                {'value': 0.1, 'label': 'Ads, short run'},
-                {'value': 2.5, 'label': 'Own price', 'detail': 'brand level'},
+                {'value': 0.5, 'label': 'Mark A'},
+                {'value': 5, 'label': 'Mark B', 'detail': 'placeholder detail'},
             ],
         },
     ),
@@ -1792,17 +2258,142 @@ TEMPLATES: dict[str, Template] = {
         },
         {
             'template': 'causal-map',
-            'page': 'build-failure-causes',
-            'title': 'A confounder opens a backdoor path',
+            'page': 'example-page',
+            'title': 'Example title',
             'nodes': [
-                {'id': 'x', 'label': 'Confounder X'},
-                {'id': 'd', 'label': 'Treatment D', 'role': 'cause'},
+                {'id': 'x', 'label': 'Factor X'},
+                {'id': 'd', 'label': 'Cause D', 'role': 'cause'},
                 {'id': 'y', 'label': 'Outcome Y', 'role': 'outcome'},
             ],
             'edges': [
                 {'from': 'x', 'to': 'd'},
                 {'from': 'x', 'to': 'y'},
-                {'from': 'd', 'to': 'y', 'label': 'causal effect'},
+                {'from': 'd', 'to': 'y', 'label': 'placeholder effect'},
+            ],
+        },
+        edge_texts=edges_causal,
+    ),
+    'flowchart': Template(
+        tpl_flowchart,
+        texts_flowchart,
+        'decisions: a path that branches, then rejoins or ends',
+        'a decision procedure: which option to pick, when to stop, what to do if X (nodes '
+        'with yes/no branches that rejoin or end)',
+        'one straight sequence with no decisions (pipeline), a loop (cycle), or a taxonomy '
+        'whose branches never rejoin (tree)',
+        {
+            'nodes': '3–8 × {id, label, kind?: "step" (default) | "decision" | "start" | "end"}',
+            'edges': '{from, to, label?} (≤3 words); every decision needs 2+ outgoing edges, '
+            'each labelled; no loops; an end node has none outgoing',
+        },
+        {
+            'template': 'flowchart',
+            'page': 'example-page',
+            'title': 'Example title',
+            'nodes': [
+                {'id': 's', 'label': 'Start', 'kind': 'start'},
+                {'id': 'q', 'label': 'Condition holds?', 'kind': 'decision'},
+                {'id': 'a', 'label': 'Action A'},
+                {'id': 'b', 'label': 'Action B'},
+                {'id': 'e', 'label': 'Done', 'kind': 'end'},
+            ],
+            'edges': [
+                {'from': 's', 'to': 'q'},
+                {'from': 'q', 'to': 'a', 'label': 'yes'},
+                {'from': 'q', 'to': 'b', 'label': 'no'},
+                {'from': 'a', 'to': 'e'},
+                {'from': 'b', 'to': 'e'},
+            ],
+        },
+        edge_texts=edges_flowchart,
+    ),
+    'mindmap': Template(
+        tpl_mindmap,
+        texts_mindmap,
+        'breakdown: a topic fanned into branches and leaves',
+        'a taxonomy or breakdown read from the middle out: types of X, components of Y, '
+        'each with a couple of examples',
+        'the branches branch further or the page is a decision tree (tree), or the parts '
+        'have no sub-parts (hub)',
+        {
+            'center': 'label',
+            'branches': '3–6 × {label, children?: ≤2 × {label}}  (a branch and its leaves '
+            'share a colour)',
+        },
+        {
+            'template': 'mindmap',
+            'page': 'example-page',
+            'title': 'Example title',
+            'center': 'Central topic',
+            'branches': [
+                {'label': 'Branch A', 'children': [{'label': 'Leaf A1'}, {'label': 'Leaf A2'}]},
+                {'label': 'Branch B', 'children': [{'label': 'Leaf B1'}]},
+                {'label': 'Branch C'},
+            ],
+        },
+    ),
+    'sequence': Template(
+        tpl_sequence,
+        texts_sequence,
+        'interaction: who sends what to whom, in order',
+        'an exchange between 2–5 parties over time, where the direction and order of each '
+        'message is the point (a protocol, a handoff, a request and its reply)',
+        'one actor doing steps in order (pipeline), or phases with no senders (timeline)',
+        {
+            'actors': '2–5 × {id, label}',
+            'messages': '1–10 × {from, to, label (≤3 words), kind?: "call" (default) | '
+            '"reply" (dashed)}  (top to bottom, in order; from ≠ to)',
+        },
+        {
+            'template': 'sequence',
+            'page': 'example-page',
+            'title': 'Example title',
+            'actors': [
+                {'id': 'a', 'label': 'Actor A'},
+                {'id': 'b', 'label': 'Actor B'},
+                {'id': 'c', 'label': 'Actor C'},
+            ],
+            'messages': [
+                {'from': 'a', 'to': 'b', 'label': 'message one'},
+                {'from': 'b', 'to': 'c', 'label': 'message two'},
+                {'from': 'c', 'to': 'b', 'label': 'reply two', 'kind': 'reply'},
+                {'from': 'b', 'to': 'a', 'label': 'reply one', 'kind': 'reply'},
+            ],
+        },
+        edge_texts=edges_sequence,
+    ),
+    'wireframe': Template(
+        tpl_wireframe,
+        texts_wireframe,
+        'layout: where things sit on a screen or page',
+        'the layout of a screen, dashboard or report: what regions it has and where '
+        '(spatial arrangement, not a concept)',
+        'the page explains an idea or process rather than a layout (use the template for '
+        'its shape)',
+        {
+            'grid': '{rows: 1–5, cols: 1–4}',
+            'regions': '2–8 × {label, row, col (1-based), rows?: span, cols?: span, '
+            'kind?: "chart" | "table" | "text" | "image" | "filter" | "nav" | "blank" '
+            '(default), note?: ≤8 words, shown as a numbered badge and listed below}  '
+            '(≤4 notes; regions must not overlap)',
+        },
+        {
+            'template': 'wireframe',
+            'page': 'example-page',
+            'title': 'Example title',
+            'grid': {'rows': 3, 'cols': 3},
+            'regions': [
+                {'label': 'Header', 'row': 1, 'col': 1, 'cols': 3, 'kind': 'nav'},
+                {
+                    'label': 'Sidebar',
+                    'row': 2,
+                    'col': 1,
+                    'rows': 2,
+                    'kind': 'filter',
+                    'note': 'placeholder note about the sidebar',
+                },
+                {'label': 'Main panel', 'row': 2, 'col': 2, 'cols': 2, 'kind': 'chart'},
+                {'label': 'Detail panel', 'row': 3, 'col': 2, 'cols': 2, 'kind': 'table'},
             ],
         },
     ),
@@ -1821,27 +2412,28 @@ TEMPLATES: dict[str, Template] = {
         },
         {
             'template': 'map',
-            'page': 'release-engineering',
-            'title': 'Marketing-mix modeling',
+            'page': 'example-page',
+            'title': 'Example title',
             'stages': [
                 {
-                    'label': 'Specify',
+                    'label': 'Stage A',
                     'cards': [
                         {
-                            'label': 'Model carryover',
-                            'detail': 'omitted adstock inflates the elasticity',
+                            'label': 'Card one',
+                            'detail': 'a risk that breaks stage A',
                             'kind': 'risk',
-                            'section': 'Carryover must be specified',
+                            'section': 'Example heading',
                         },
                     ],
                 },
                 {
-                    'label': 'Allocate',
-                    'cards': [{'label': 'Flat maximum', 'detail': 'the optimum is a range'}],
+                    'label': 'Stage B',
+                    'cards': [{'label': 'Card two', 'detail': 'placeholder detail'}],
                 },
             ],
         },
         max_words=MAP_MAX_WORDS,
+        max_words_why='a page overview covers every section, so it has its own larger budget',
     ),
 }
 
@@ -1849,6 +2441,24 @@ TEMPLATES: dict[str, Template] = {
 # ---- checks -------------------------------------------------------------
 def words(s: str) -> int:
     return len(re.findall(r'\S+', s))
+
+
+def strings(obj):
+    """Every string value in a nested spec."""
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            yield from strings(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from strings(v)
+
+
+def copied_example_text(spec: dict, example: dict) -> list[str]:
+    """Example strings of more than 3 words that the spec repeats verbatim (MZY-366)."""
+    mine = set(strings(spec))
+    return sorted({x for x in strings(example) if words(x) > 3 and x in mine})
 
 
 def check_spec(spec: dict) -> tuple[list[str], list[str]]:
@@ -1861,6 +2471,7 @@ def check_spec(spec: dict) -> tuple[list[str], list[str]]:
             errors.append(f'missing {k!r}')
     try:
         labels, details, notes = TEMPLATES[t].texts(spec)
+        TEMPLATES[t].edge_texts(spec)
     except (KeyError, TypeError, AttributeError) as e:
         return [f'malformed {t} spec ({e!r}); see `visual_summary.py schema {t}`'], []
     for label in labels:
@@ -1872,12 +2483,10 @@ def check_spec(spec: dict) -> tuple[list[str], list[str]]:
     for n in notes:
         if words(n) > MAX_NOTE_WORDS:
             errors.append(f'note/verdict over {MAX_NOTE_WORDS} words: {n!r}')
-    edges = [n['edge'] for n, _ in walk(spec['root']) if n.get('edge')] if t == 'tree' else []
-    if t == 'causal-map':
-        edges = [e['label'] for e in spec.get('edges', []) if e.get('label')]
+    edges = TEMPLATES[t].edge_texts(spec)
     for e in edges:
-        if words(e) > MAX_EDGE_WORDS:
-            errors.append(f'edge label over {MAX_EDGE_WORDS} words: {e!r}')
+        if words(e) > TEMPLATES[t].edge_words:
+            errors.append(f'edge label over {TEMPLATES[t].edge_words} words: {e!r}')
     if t == 'venn':
         for k in ('left', 'right', 'both'):
             if len(spec.get(k, {}).get('points', [])) > 3:
@@ -1888,11 +2497,14 @@ def check_spec(spec: dict) -> tuple[list[str], list[str]]:
             f'characters Excalifont may lack (shown in a fallback font): {" ".join(odd)}; '
             'prefer plain words'
         )
+    for x in copied_example_text(spec, TEMPLATES[t].example):
+        warnings.append(f'example text copied: {x!r}')
     total = sum(words(x) for x in labels + details + notes + edges)
     tpl = TEMPLATES[t]
     if total > tpl.max_words:
+        kind = 'exception cap' if tpl.exception else 'limit'
         errors.append(
-            f"{total} words in the drawing (limit {tpl.max_words}); cut, don't shrink fonts"
+            f"{total} words in the drawing ({kind} {tpl.max_words}); cut, don't shrink fonts"
         )
     return errors, warnings
 
@@ -2205,6 +2817,12 @@ def cmd_schema(name: str) -> int:
         'detail_words': MAX_DETAIL_WORDS,
         'note_words': MAX_NOTE_WORDS,
         'max_total_words': t.max_words,
+        'word_budget': {
+            'default': MAX_WORDS,
+            'cap': t.max_words,
+            'exception': t.exception,
+            **({'justification': t.max_words_why} if t.max_words_why else {}),
+        },
     }
     out = {
         'template': name,

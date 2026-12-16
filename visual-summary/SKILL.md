@@ -5,7 +5,8 @@ description: >
   overview under `## Visual summary` that covers the whole page, plus optional
   drawings for individual sections. The agent never
   places coordinates: it picks a layout template (map, pipeline, hub, contrast, cycle,
-  matrix, timeline, tree, funnel/pyramid, venn, spectrum, causal-map), writes a short JSON spec of
+  matrix, timeline, tree, funnel/pyramid, venn, spectrum, causal-map, flowchart, mindmap,
+  sequence, wireframe), writes a short JSON spec of
   labels, and the co-located visual_summary.py builds an Obsidian
   `.excalidraw.md` file with text bound in shapes, arrows bound to them and
   details grouped with their shape (editable by hand), checks word budgets,
@@ -16,8 +17,8 @@ description: >
 
 # Visual Summary
 
-> **Status:** twelve templates, validated on real topic pages (MZY-315,
-> MZY-347, MZY-348). Not wired into the template `CLAUDE.md` or scheduled operations: a human
+> **Status:** sixteen templates, validated on real topic pages (MZY-315,
+> MZY-347, MZY-348, MZY-409). Not wired into the template `CLAUDE.md` or scheduled operations: a human
 > reviews every drawing.
 
 A visual summary is **not a diagram of the page's text**: the shapes carry the meaning,
@@ -29,11 +30,13 @@ words only label them. A page gets two kinds of drawing:
   to three cards (a fact, a risk or a tip) that link to the section they come from. On a
   short page whose sections all serve one idea, a single-idea template is the overview.
 - **Section drawings** (optional, any number): one concept from one section, embedded
-  under that section's heading, drawn with a single-idea template (**≤ 100 words**):
+  under that section's heading, drawn with a single-idea template (**≤ 40 words**):
   order (pipeline), composition (hub), tension (contrast), feedback (cycle),
   classification (matrix), time (timeline), hierarchy (tree), rank (funnel/pyramid),
-  overlap (venn), scale (spectrum) or causation (causal-map). Draw one only where the section has its own shape worth seeing (a
-  decision tree, a before/after, a set of model terms), not for every section.
+  overlap (venn), scale (spectrum), causation (causal-map), decisions (flowchart),
+  breakdown (mindmap), interaction (sequence) or layout (wireframe). Draw one only where
+  the section has its own shape worth seeing (a decision procedure, a before/after, a set
+  of model terms), not for every section.
 
 The implementation is `visual_summary.py`, co-located with this file
 (`<skills-dir>/visual-summary/visual_summary.py` once installed). The script owns
@@ -75,13 +78,29 @@ the sections, if any, that deserve their own drawing, picking each one's shape:
 | Two lenses whose common ground matters as much as their differences | `venn` | copyleft-vs-permissive-licenses, long-run-maintenance-effects |
 | A few values on one scale, where the gaps between them are the point | `spectrum` | release-engineering (support-window benchmarks), license-permissiveness (permissiveness scale) |
 | What drives an outcome and in which direction, or which variables cause which (a DAG) | `causal-map` | contributor-churn-factors, build-failure-causes (overview and the flaky-test DAG) |
+| A decision procedure: options chosen by yes/no questions, branches that rejoin or end | `flowchart` | choosing-the-right-forum, security-vulnerability-disclosure |
+| A topic broken into kinds or components, each with a couple of examples, read from the middle out | `mindmap` | project-infrastructure, choosing-the-right-forum |
+| Who sends what to whom, in which order (2–5 parties) | `sequence` | security-vulnerability-disclosure, releasing-and-signing |
+| Where things sit on a screen, page or dashboard (layout, not a concept) | `wireframe` | launching-an-open-source-project (front page); open-source-publicity is a marginal fit |
+
+The four newest templates (MZY-409) were each checked on two pages of the public
+`examples/software-craft` vault. Flowchart, mindmap and sequence read well on both; the
+wireframe on one only: just one page there describes a layout, and the second, a list of
+announcement channels, reads as a layout only by stretching it.
 
 Section drawings validated on release-engineering: `hub` (build tooling),
 `contrast` (branching policy), `tree` (choosing a branching model), `spectrum`
 (support-window benchmarks).
 
 `visual_summary.py list` prints each template's *use when* and *not when*. Common
-near-misses: a pipeline is steps someone **does**, a timeline is phases something
+near-misses: a **pipeline** is one straight run, a **flowchart** is a run with decisions
+(yes/no questions whose branches rejoin or end), and a **tree** is a taxonomy or decision
+tree whose branches never rejoin (it grows one way; a **mindmap** fans out from the middle
+to both sides with branches and leaves, and does not go deeper than two levels); a
+**sequence** is for several parties exchanging messages, so one actor doing steps is a
+pipeline; a **wireframe** shows *where* things sit, so use it only when the page describes a
+layout, and give it a section drawing, not the overview (it documents a design, not the
+page's idea); a pipeline is steps someone **does**, a timeline is phases something
 **goes through**; a contrast is for opposition, a venn when the page argues the two
 **share** more than they differ (long-run-maintenance-effects reads better as a venn);
 a causal-map is for arrows that mean *causes*, not *comes next* (pipeline) or *is part of*
@@ -103,10 +122,19 @@ the script:
 
 - **Labels ≤ 4 words**: the noun phrase that names the box. Tree edge labels ≤ 3 words.
 - **Details / points ≤ 8 words**, **notes / verdict ≤ 12 words**.
-- **Total words**: single-idea templates ≤ 100, `map` ≤ 200; the build fails above.
-  These are ceilings, not targets: the per-label limits above keep each box short, and
-  fewer words read faster. Cut words; never shrink fonts or pack sentences. Titles and
-  subtitles are not counted.
+- **Total words**: ≤ 40 for every template except `map` (≤ 200, its own budget); the build
+  fails above. The per-label limits above keep each box short, and fewer words read
+  faster. Cut words; never shrink fonts or pack sentences. Titles and subtitles are not
+  counted. Flowchart and sequence edge or message labels are ≤ 3 words.
+- **Word-budget exceptions.** A template may raise its cap to at most **60** words, but
+  only through a `max_words` override on its entry in `visual_summary.py`, never
+  silently: the override needs a one-line `max_words_why`, `schema <template>` prints the
+  effective cap under `limits.word_budget` and flags the exception, the build fails above
+  the cap, and a value over 60 refuses to load. Exceptions in use, with their
+  justification: **none**. Sequence and wireframe looked like candidates, but the real
+  pages checked needed 12–16 and 22–27 words, so they keep 40. (`map`'s 200 predates the
+  rule and is its own page-overview budget.) Add an exception only after a real page
+  shows 40 cannot carry the format, and record the one-line justification here.
 - `map`: 2–7 lanes of 1–3 cards. A card is one idea from one section: a `fact`
   (default), a `risk` (where the method breaks) or a `tip` (what saves it). Give each
   card the `section` it comes from (the heading, or a unique prefix of it): the card
@@ -131,8 +159,24 @@ the script:
   Edge labels are fine on a node that four or more arrows converge on: the build moves
   each label to its source end. When sources each feed two such nodes, keep
   `direction: "right"`: in `down` their labels sit side by side and the drawing gets wide.
+- `flowchart`: 3–8 nodes; mark the entry `start`, exits `end`, and questions `decision`
+  (a diamond; needs 2+ outgoing edges, each labelled yes/no or the answer). No loops: a
+  loop belongs in a `cycle`. Keep it under ~1,000px wide (the build refuses wider).
+- `mindmap`: 3–6 branches, each with at most two leaves. Branch colour carries the grouping.
+  A deeper breakdown is a `tree`.
+- `sequence`: 2–5 actors, 1–10 messages in order from top to bottom; `kind: "reply"`
+  draws a message dashed. Each lifeline is a thin shape grouped with its actor and every
+  arrow is bound to its two lifelines: moving an actor in Obsidian takes its lifeline
+  along and the arrows follow; moving a lifeline alone keeps them attached too.
+- `wireframe`: a `grid` of rows × columns, regions placed by 1-based `row`/`col` with
+  optional `rows`/`cols` spans, an optional `kind` for the grey placeholder hint, and at
+  most four `note`s, shown as numbered badges. Resizing a region keeps its text bound,
+  but not its hint or badge, which stay as drawn.
 - Numbers only when they are the point (benchmarks, ratios, cell values), copied
   exactly from the page.
+- **Never copy the schema example.** Its text is generic placeholders ("Stage A", "a risk
+  that breaks stage A"); a phrase of more than three words repeated verbatim draws
+  `warning: example text copied`. Write every label from the page.
 - Plain words over symbols: Excalifont lacks arrows and maths glyphs (→, ≈, Γ). The
   build warns when a label uses one.
 
@@ -147,7 +191,7 @@ python3 <skills-dir>/visual-summary/visual_summary.py build <spec.json> \
 
 Name section drawings `<slug>--<key>.excalidraw.md` (e.g.
 `release-engineering--branching`). Fix every `error:`. Treat `warning: overlap`,
-`warning: arrow … crosses` and `warning: section …` as errors (shorten the label, drop a
+`warning: arrow … crosses`, `warning: example text copied` and `warning: section …` as errors (shorten the label, drop a
 detail, fix the heading), and the word-count warning as a prompt to cut.
 
 The build prints the embed line with the drawing's width (`embed: ![[<name>|<px>]]`).
@@ -155,7 +199,10 @@ The plugin's default embed width is 400px, which shrinks a wide drawing to unrea
 text, so always embed with that width: the page column caps it, and the drawing then
 fills the column. Keep drawings under ~1,000px wide so text stays legible at column
 width (trees grow left to right by default for this reason; `direction: "down"` draws
-them top-down, and does the same for a deep causal-map).
+them top-down, and does the same for a deep causal-map). The new types: a flowchart is
+tall and narrow (~500px, a sequence about 600–850px), so embed it with the printed width
+and it will sit at that width rather than fill the column, which is fine; a mindmap
+(~1,000px) and a wireframe (900px) fill the column.
 
 The file stores the spec (`visual_summary.py spec <drawing>` prints it back, for a
 refresh) and tags every generated element with `customData.visualSummary.specHash`,
@@ -181,7 +228,8 @@ Open both PNGs and check:
    their shapes?
 2. **Isomorphism test** (`--no-text`): with every word removed, does the structure
    alone still say *lanes of cards / flow / hub / loop / 2×2 / phases / tree / funnel /
-   overlap / points on a scale / arrows converging on an outcome*? If the
+   overlap / points on a scale / arrows converging on an outcome / a path with a diamond
+   fork / a centre fanned both ways / lifelines with arrows between / a grid of panels*? If the
    bare shapes could be any diagram, the template is wrong for this page.
 
 If either fails, revise the spec and rebuild. Do not hand-edit the generated JSON.
